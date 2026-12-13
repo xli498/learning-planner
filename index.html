@@ -583,13 +583,20 @@
         }
       }
       let state = loadState();
-      function save() {
+      function persist(plan) {
         try {
-          localStorage.setItem(KEY, JSON.stringify(state));
-        } catch (e) {
-          toast("本地存储不可用或已满，本次更改不会被保存。");
+          localStorage.setItem(KEY, JSON.stringify(plan));
+          return true;
+        } catch {
+          return false;
         }
+      }
+      function save() {
+        ensureStarterMaterialCoverage(state);
+        const saved = persist(state);
         render();
+        if (!saved) toast("本地存储不可用或已满。更改仅在本页有效，请立即导出备份。");
+        return saved;
       }
       function showScreen(screen) {
         activeScreen = screen;
@@ -738,23 +745,23 @@
           source: "initial",
           changes: [`已生成“${target}”起步结构；资料均为待替换占位，不代表你的真实资料`],
         });
-        save();
+        if (!save()) return;
         document.getElementById("step3").classList.add("current");
         toast("起步结构已生成。资料占位已放进“资料与设置”，现在添加第一条任务。");
         showScreen("today");
       }
-      function ensureStarterMaterialCoverage() {
-        const preset = normalizeGoalName(state.goal.name || "");
-        if (!STARTER_TEMPLATES[preset] || !state.subjects.length) return false;
+      function ensureStarterMaterialCoverage(plan) {
+        const preset = normalizeGoalName(plan.goal.name || "");
+        if (!STARTER_TEMPLATES[preset] || !plan.subjects.length) return false;
         let changed = false;
-        state.subjects.forEach((subject) => {
+        plan.subjects.forEach((subject) => {
           // 仅当该科完全没有任何资料时补占位；用户全部暂停资料是明确意图，不对抗
-          const hasAnyMaterial = state.materials.some(
+          const hasAnyMaterial = plan.materials.some(
             (item) => item.subjectId === subject.id,
           );
           if (hasAnyMaterial) return;
           const suffix = preset === "四六级" ? "教材/题册" : "教材/课程";
-          state.materials.push({
+          plan.materials.push({
             id: uid("m"),
             subjectId: subject.id,
             name: `${subject.name}主资料（请替换为你的${suffix}）`,
@@ -763,7 +770,7 @@
           changed = true;
         });
         if (changed) {
-          state.planVersions.push({
+          plan.planVersions.push({
             id: uid("v"),
             createdAt: new Date().toISOString(),
             source: "starter-material-repair",
@@ -797,7 +804,7 @@
           createStarterPlan(true);
           return;
         }
-        save();
+        if (!save()) return;
         toast(recognized && recognized !== rawName ? `已识别并保存为“${recognized}”。` : "基础信息已保存。现在添加第一条任务。");
         showScreen("today");
       }
@@ -827,7 +834,7 @@
           source: "initial",
           changes: ["目标切换：清空模块、资料和任务"],
         });
-        save();
+        if (!save()) return;
         toast("已切换目标；模块与任务已清空。");
       }
       function addSubject() {
@@ -867,7 +874,7 @@
         const name = nextName.trim();
         if (!name) return toast("资料名称不能为空。");
         item.name = name;
-        save();
+        if (!save()) return;
         toast("资料名称已更新。");
       }
       function taskSubjectChanged() {
@@ -923,7 +930,7 @@
         ["knowledgePoint", "quantity", "steps", "review"].forEach(
           (id) => (document.getElementById(id).value = ""),
         );
-        save();
+        if (!save()) return;
         showScreen("today");
         toast("已加入今天，直接开始吧。");
       }
@@ -948,7 +955,7 @@
           minutes: quickMinutes, status: "todo", scheduledDate: today(), events: [],
         });
         field.value = "";
-        save();
+        if (!save()) return;
         toast("已加入今天。");
       }
       function subjectName(id) {
@@ -981,8 +988,7 @@
         undoTask = { id, status: t.status };
         t.status = "completed";
         t.events.push({ at: new Date().toISOString(), type: "completed" });
-        save();
-        toast("已完成。5 秒内可撤销。");
+        if (save()) toast("已完成。5 秒内可撤销。");
         clearTimeout(undoTimer);
         undoTimer = setTimeout(() => (undoTask = null), 5000);
       }
@@ -992,7 +998,7 @@
         t.status = undoTask.status;
         t.events.push({ at: new Date().toISOString(), type: "undo" });
         undoTask = null;
-        save();
+        if (!save()) return;
         toast("已撤销完成。");
       }
       let adjustingId = null,
@@ -1084,7 +1090,7 @@
           ],
         });
         adjustDialog.close();
-        save();
+        if (!save()) return;
         toast("已确认调整，并创建可追溯版本。");
       }
       function exportData() {
@@ -1204,28 +1210,51 @@
             Array.isArray(t.events),
         );
       }
+      // Keep legacy local plans readable. Apply stricter checks to incoming
+      // backups before they can replace anything in this browser.
+      function validBackup(plan) {
+        const calendarDate = (value) => {
+          if (!isDate(value) || value.startsWith("0000-")) return false;
+          const date = new Date(value + "T00:00:00Z");
+          return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+        };
+        if (!isValidImport(plan)) return false;
+        if (plan.goal.examDate && !calendarDate(plan.goal.examDate)) return false;
+        const owners = new Map(plan.materials.map((m) => [m.id, m.subjectId]));
+        const ids = new Set();
+        for (const task of plan.tasks) {
+          if (ids.has(task.id) || !calendarDate(task.scheduledDate)) return false;
+          if (task.materialId && owners.get(task.materialId) !== task.subjectId) return false;
+          ids.add(task.id);
+        }
+        return true;
+      }
       function importData(e) {
-        let f = e.target.files[0];
+        const f = e.target.files[0];
         if (!f) return;
-        let r = new FileReader();
+        const r = new FileReader();
+        r.onerror = () => toast("读取文件失败，未覆盖当前计划。");
         r.onload = () => {
+          let plan;
           try {
-            let d = JSON.parse(r.result);
-            if (!isValidImport(d)) throw Error("schema");
-            if (!confirm("导入会覆盖当前本地计划，确认导入？")) return;
-            state = d;
-            save();
-            toast("导入成功。");
+            plan = JSON.parse(r.result);
+            if (!validBackup(plan)) throw Error("schema");
           } catch {
-            toast("导入失败：文件不是有效的计划数据。");
+            return toast("导入失败：计划数据无效，未覆盖当前计划。");
           }
+          if (!confirm("导入会覆盖当前本地计划，确认导入？")) return;
+          ensureStarterMaterialCoverage(plan);
+          if (!persist(plan)) return toast("本地存储不可用或已满，未覆盖当前计划。");
+          clearTimeout(undoTimer);
+          undoTask = null;
+          state = plan;
+          render();
+          toast("导入成功。");
         };
         r.readAsText(f);
         e.target.value = "";
       }
       function render() {
-        const repaired = ensureStarterMaterialCoverage();
-        if (repaired) localStorage.setItem(KEY, JSON.stringify(state));
         bindGoal();
         const opts = state.subjects
           .map((s) => `<option value="${s.id}">${esc(s.name)}</option>`)
@@ -1306,6 +1335,8 @@
           cls = `task ${t.priority} ${t.status === "completed" ? "done" : ""}`;
         return `<article class="${cls}"><h3>${featured ? "现在做 · " : ""}${esc(t.knowledgePoint)}</h3><span class="pill">${esc(subjectName(t.subjectId))}</span><span class="pill ${m?.role || ""}">${esc(m?.name || "未绑定资料")} · ${role}</span><span class="pill">${t.priority === "high" ? "高" : t.priority === "medium" ? "中" : "低"}优先级</span><span class="pill">${statusLabel(t.status)}</span><p><b>完成量：</b>${esc(t.quantity)} · 约 ${t.minutes} 分钟</p><p><b>步骤：</b>${esc(t.steps)}</p><p><b>复盘：</b>${esc(t.review)}</p><div class="row">${t.status !== "completed" ? `<button onclick="start('${t.id}')">开始</button><button onclick="done('${t.id}')">完成</button><button class="secondary" onclick="adjust('${t.id}','postpone')">延期</button><button class="secondary" onclick="adjust('${t.id}','blocked')">卡住</button>` : `<button class="secondary" onclick="undo('${t.id}')">撤销完成</button>`}</div></article>`;
       }
+      if (ensureStarterMaterialCoverage(state) && !persist(state))
+        toast("补齐的资料未能保存，请导出备份。");
       render();
     </script>
   </body>
