@@ -512,6 +512,12 @@
       </div>
     </header>
     <main class="wrap">
+      <aside id="storageNotice" role="alert" hidden style="padding:16px;background:#fff4da;color:#633e12;border-radius:14px;margin-bottom:16px">
+        <p id="storageMessage"></p>
+        <button id="backupView" type="button">导出当前页面</button>
+        <button id="backupSource" type="button" hidden>下载未解析的原始数据</button>
+        <button id="reloadPlan" type="button">重新载入</button>
+      </aside>
       <section class="screen" id="screenToday">
         <section id="welcome" hidden>
           <div class="desk">
@@ -718,28 +724,64 @@
         planVersions: [],
         settings: { storage: "localStorage", privacyAccepted: false },
       });
+      let snapshot = null, damaged = false;
+      const notice = document.getElementById("storageNotice");
+      const backupSource = document.getElementById("backupSource");
+      function warnStorage(message) {
+        document.getElementById("storageMessage").textContent = message;
+        backupSource.hidden = !damaged;
+        notice.hidden = false;
+        return false;
+      }
+      const staleMessage = "其他页面已更改计划。本页不会覆盖新版本，请先导出当前页面，再重新载入。";
+      const damagedMessage = "原计划无法读取，自动保存已暂停。先下载原始数据，再导入有效备份恢复。";
+      const unavailableMessage = "本地存储不可用或已满。更改仅在本页有效，请立即导出备份。";
       function loadState() {
         try {
-          const stored = JSON.parse(localStorage.getItem(KEY) || "null");
-          return isValidImport(stored) ? stored : blank();
+          snapshot = localStorage.getItem(KEY);
         } catch {
+          warnStorage(unavailableMessage);
           return blank();
         }
+        if (snapshot === null) return blank();
+        try {
+          const stored = JSON.parse(snapshot);
+          if (isValidImport(stored)) return stored;
+        } catch { /* Keep the original bytes for recovery. */ }
+        damaged = true;
+        warnStorage(damagedMessage);
+        return blank();
       }
       let state = loadState();
-      function persist(plan) {
+      window.addEventListener("storage", event => {
+        if (event.key === KEY || event.key === null) {
+          if (event.newValue !== snapshot) warnStorage(staleMessage);
+        }
+      });
+      document.getElementById("backupView").onclick = exportData;
+      backupSource.onclick = () => downloadPlan(snapshot, "learning-planner-recovery.json");
+      document.getElementById("reloadPlan").onclick = () => {
+        if (confirm("重新载入将丢弃本页未保存的更改，确认已备份？")) location.reload();
+      };
+      function persist(plan, restoring = false) {
         try {
-          localStorage.setItem(KEY, JSON.stringify(plan));
+          if (localStorage.getItem(KEY) !== snapshot) return warnStorage(staleMessage);
+          if (damaged && !restoring) return warnStorage(damagedMessage);
+          const next = JSON.stringify(plan);
+          localStorage.setItem(KEY, next);
+          snapshot = next;
+          damaged = false;
+          notice.hidden = true;
           return true;
         } catch {
-          return false;
+          return warnStorage(unavailableMessage);
         }
       }
       function save() {
         ensureStarterMaterialCoverage(state);
         const saved = persist(state);
         render();
-        if (!saved) toast("本地存储不可用或已满。更改仅在本页有效，请立即导出备份。");
+        if (!saved) toast(document.getElementById("storageMessage").textContent);
         return saved;
       }
       function showScreen(screen) {
@@ -1361,15 +1403,18 @@
         toast("已确认调整，并创建可追溯版本。");
       }
       function exportData() {
+        downloadPlan(JSON.stringify(state, null, 2), "learning-planner-local-export.json");
+      }
+      function downloadPlan(text, filename) {
         const a = document.createElement("a");
         a.href = URL.createObjectURL(
-          new Blob([JSON.stringify(state, null, 2)], {
+          new Blob([text], {
             type: "application/json",
           }),
         );
-        a.download = "learning-planner-local-export.json";
+        a.download = filename;
         a.click();
-        URL.revokeObjectURL(a.href);
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
         toast("已导出本地数据。");
       }
       function isDate(value) {
@@ -1511,7 +1556,7 @@
           }
           if (!confirm("导入会覆盖当前本地计划，确认导入？")) return;
           ensureStarterMaterialCoverage(plan);
-          if (!persist(plan)) return toast("本地存储不可用或已满，未覆盖当前计划。");
+          if (!persist(plan, true)) return toast("未覆盖当前计划。" + document.getElementById("storageMessage").textContent);
           clearTimeout(undoTimer);
           undoTask = null;
           state = plan;

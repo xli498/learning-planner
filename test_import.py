@@ -21,9 +21,10 @@ def main():
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"))
-        page = browser.new_page()
+        context = browser.new_context()
+        page = context.new_page()
         page.on("dialog", lambda dialog: dialog.accept())
-        page.route("http://localhost/index.html", lambda route: route.fulfill(
+        context.route("http://localhost/index.html", lambda route: route.fulfill(
             path=Path(__file__).with_name("index.html"), content_type="text/html",
         ))
         page.goto("http://localhost/index.html")
@@ -62,6 +63,25 @@ def main():
         assert len(restored["materials"]) == 1
         page.reload()
         assert page.evaluate("state") == restored
+        other_page = page.context.new_page()
+        other_page.goto(page.url)
+        page.evaluate("state.goal.name = '新计划'; save()")
+        other_page.wait_for_selector("#storageNotice")
+        assert not other_page.evaluate("state.goal.name = '过时计划'; save()")
+        assert page.evaluate("JSON.parse(localStorage.getItem(KEY)).goal.name") == "新计划"
+        other_page.close()
+        page.evaluate("localStorage.setItem(KEY, '{bad')")
+        page.reload()
+        assert page.is_visible("#backupSource")
+        assert not page.evaluate("save()")
+        assert page.evaluate("localStorage.getItem(KEY)") == "{bad"
+        with page.expect_download() as download:
+            page.click("#backupSource")
+        assert download.value.path().read_text() == "{bad"
+        import_plan(page, restored, "成功")
+        page.reload()
+        assert page.evaluate("state") == restored
+        assert page.is_hidden("#storageNotice")
         browser.close()
 
 
